@@ -9,6 +9,7 @@ import {
 import type { Status, Transport } from './transport.js';
 import { BOARD_HTML, injectStyle } from './markup.js';
 import { HybridTransport, RtcLink } from './rtc.js';
+import { runLobby, savedDevices, setupVideoPanel, type DeviceChoice } from './call-ui.js';
 import { Renderer, type Laser } from './render.js';
 import { pdfToPages } from './pdf.js';
 
@@ -22,6 +23,8 @@ export interface BoardConfig {
   iceServers?: RTCIceServer[];
   /** Kısa ömürlü TURN bilgisi gibi açılışta alınan ICE sunucuları; hata ya da boş dönerse iceServers kullanılır. */
   getIceServers?: () => Promise<RTCIceServer[] | null>;
+  /** true ise görüşmeden önce cihaz kontrolü ekranı açılır (uygulamada açık, testlerde kapalı). */
+  lobby?: boolean;
   net?: 'auto' | 'bc';
   nocache?: boolean;
   batchMs?: number;
@@ -60,7 +63,9 @@ const net = new HybridTransport(bc, null, cfg.net ?? 'auto');
 const remoteAudio = $<HTMLAudioElement>('remoteAudio');
 const soundBtn = $<HTMLButtonElement>('sesac');
 const mediaNote = $('medianotice');
+const panel = setupVideoPanel();
 let media: MediaStream | null = null;
+let screenTrack: MediaStreamTrack | null = null;
 
 /** Mesajlaşma uygulamalarının kendi içindeki tarayıcılar çoğu zaman kamera/mikrofon izni vermez. */
 function inAppBrowser(): boolean {
@@ -73,26 +78,25 @@ function mediaError(e: any): string {
   if (n === 'NotReadableError' || n === 'AbortError') return 'Kamera ya da mikrofon başka bir uygulamada açık (Zoom, Teams, WhatsApp görüşmesi?). Onu kapatıp sayfayı yenileyin.';
   return 'Kamera ve mikrofon açılamadı.';
 }
-async function getMedia(): Promise<MediaStream | null> {
+async function getMedia(d: DeviceChoice = savedDevices()): Promise<{ media: MediaStream | null; note: string }> {
   if (!navigator.mediaDevices?.getUserMedia) {
-    mediaNote.textContent = inAppBrowser()
+    const note = inAppBrowser()
       ? 'Bu uygulamanın içindeki tarayıcı kamera ve mikrofonu açamıyor. Bağlantıyı Chrome ya da Safari\'de açın.'
       : 'Bu tarayıcı kamera ve mikrofonu açamıyor. Chrome ya da Safari ile deneyin.';
-    return null;
+    return { media: null, note };
   }
-  const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-  const video = { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 15, max: 20 } };
+  const audio: MediaTrackConstraints = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...(d.mic ? { deviceId: { ideal: d.mic } } : {}) };
+  const video: MediaTrackConstraints = { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 15, max: 20 }, ...(d.cam ? { deviceId: { ideal: d.cam } } : {}) };
   let firstErr: any;
   for (const c of [{ audio, video }, { audio }, { video }] as MediaStreamConstraints[]) {
     try {
       const m = await navigator.mediaDevices.getUserMedia(c);
-      if (!c.video) mediaNote.textContent = 'Kamera açılamadı; yalnız sesle devam ediliyor. ' + mediaError(firstErr);
-      else if (!c.audio) mediaNote.textContent = 'Mikrofon açılamadı! Karşı taraf sizi duyamaz. ' + mediaError(firstErr);
-      return m;
+      const note = !c.video ? 'Kamera açılamadı; yalnız sesle devam ediliyor. ' + mediaError(firstErr)
+        : !c.audio ? 'Mikrofon açılamadı! Karşı taraf sizi duyamaz. ' + mediaError(firstErr) : '';
+      return { media: m, note };
     } catch (e) { firstErr ??= e; if ((e as any)?.name === 'NotAllowedError') break; }
   }
-  mediaNote.textContent = mediaError(firstErr) + (inAppBrowser() ? ' Bağlantıyı Chrome ya da Safari\'de açmak çoğu zaman çözer.' : '');
-  return null;
+  return { media: null, note: mediaError(firstErr) + (inAppBrowser() ? ' Bağlantıyı Chrome ya da Safari\'de açmak çoğu zaman çözer.' : '') };
 }
 
 /** Karşı tarafın sesi ayrı bir <audio> öğesinden çalınır; tarayıcı dokunmadan çalmaya izin vermezse "Sesi aç" düğmesi çıkar. */
@@ -102,21 +106,39 @@ function playRemote() {
   if (!remoteAudio.paused) { soundBtn.hidden = true; return; }
   remoteAudio.play().then(() => { soundBtn.hidden = true; }).catch(() => { soundBtn.hidden = false; });
 }
+/**
+ * Kullanıcı dokunuşu sürerken ses öğesini bir kez çalıştırır (sessiz akışla). Tarayıcılar (özellikle iPhone)
+ * bir kez dokunuşla çalan öğenin sonradan karşı tarafın sesini de çalmasına izin verir.
+ */
+function unlockAudio() {
+  void meterCtx?.resume().catch(() => {});
+  if (remoteAudio.srcObject) { playRemote(); return; }
+  try {
+    const AC = (window as any).AudioContext ?? (window as any).webkitAudioContext;
+    if (AC) { const ctx = new AC() as AudioContext; remoteAudio.srcObject = ctx.createMediaStreamDestination().stream; }
+    void remoteAudio.play().catch(() => {});
+  } catch { /* olmazsa "Sesi aç" düğmesi var */ }
+}
 soundBtn.addEventListener('click', ev => { ev.stopPropagation(); playRemote(); void meterCtx?.resume(); });
 // Odada herhangi bir dokunuş da sesi açar (tarayıcının "kullanıcı etkileşimi" şartı)
 for (const ev of ['pointerdown', 'keydown', 'touchend']) document.addEventListener(ev, () => { if (remoteAudio.paused) playRemote(); void meterCtx?.resume(); }, { capture: true });
+function applySpeaker(id: string) { (remoteAudio as any).setSinkId?.(id).catch(() => {}); }
+{ const sp = savedDevices().speaker; if (sp) applySpeaker(sp); }
 
-// ---------- mikrofon / kamera düğmeleri ve ses göstergeleri ----------
+// ---------- mikrofon / kamera / ekran paylaşımı düğmeleri ve ses göstergeleri ----------
 const micBtn = $<HTMLButtonElement>('mic');
 const camBtn = $<HTMLButtonElement>('cam');
+const shareBtn = $<HTMLButtonElement>('share');
+const devBtn = $<HTMLButtonElement>('devices');
 const peerNote = $('peermedia');
+const micOn = () => !!media?.getAudioTracks().some(t => t.enabled && t.readyState === 'live');
+const camOn = () => !!media?.getVideoTracks().some(t => t.enabled && t.readyState === 'live');
+const sendMediaState = () => net.send('medya', { role, mic: micOn(), cam: camOn(), screen: !!screenTrack });
 function setTrack(kind: 'audio' | 'video', on: boolean) {
   for (const t of media?.getTracks() ?? []) if (t.kind === kind) t.enabled = on;
   refreshMediaButtons();
-  net.send('medya', { role, mic: micOn(), cam: camOn() });
+  sendMediaState();
 }
-const micOn = () => !!media?.getAudioTracks().some(t => t.enabled && t.readyState === 'live');
-const camOn = () => !!media?.getVideoTracks().some(t => t.enabled && t.readyState === 'live');
 function refreshMediaButtons() {
   const hasA = !!media?.getAudioTracks().length, hasV = !!media?.getVideoTracks().length;
   micBtn.disabled = !hasA; camBtn.disabled = !hasV;
@@ -124,20 +146,70 @@ function refreshMediaButtons() {
   camBtn.textContent = !hasV ? 'Kamera yok' : camOn() ? 'Kamera açık' : 'Kamera kapalı';
   micBtn.setAttribute('aria-pressed', String(micOn())); camBtn.setAttribute('aria-pressed', String(camOn()));
   micBtn.dataset.off = String(hasA && !micOn()); camBtn.dataset.off = String(hasV && !camOn());
+  shareBtn.textContent = screenTrack ? 'Paylaşımı durdur' : 'Ekran paylaş';
+  shareBtn.setAttribute('aria-pressed', String(!!screenTrack));
+  shareBtn.disabled = !rtc;
 }
 micBtn.addEventListener('click', ev => { ev.stopPropagation(); setTrack('audio', !micOn()); });
 camBtn.addEventListener('click', ev => { ev.stopPropagation(); setTrack('video', !camOn()); });
 
-let meterCtx: AudioContext | null = null;
-function startLocalMeter(m: MediaStream) {
+// Ekran paylaşımı: kameranın yerine ekran gönderilir (yeniden bağlanmadan). Telefon tarayıcıları paylaşamaz, yalnız izler.
+shareBtn.hidden = isV || !navigator.mediaDevices?.getDisplayMedia;
+async function startShare() {
+  try {
+    const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 10, max: 15 } }, audio: false });
+    const t = s.getVideoTracks()[0]; if (!t) return;
+    t.contentHint = 'detail'; // yazı ve çizgi net kalsın
+    t.addEventListener('ended', () => { if (screenTrack === t) void stopShare(); });
+    screenTrack = t;
+    await rtc?.setVideoTrack(t, true);
+    localVideo.srcObject = s; localVideo.dataset.screen = 'true';
+    $('notice').textContent = 'Ekranınız paylaşılıyor';
+  } catch (e: any) {
+    if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') $('notice').textContent = 'Ekran paylaşılamadı: ' + (e?.message ?? e);
+  }
+  refreshMediaButtons(); sendMediaState();
+}
+async function stopShare() {
+  const t = screenTrack; screenTrack = null; t?.stop();
+  await rtc?.setVideoTrack(null, false);
+  localVideo.srcObject = media; delete localVideo.dataset.screen;
+  if ($('notice').textContent === 'Ekranınız paylaşılıyor') $('notice').textContent = '';
+  refreshMediaButtons(); sendMediaState();
+}
+shareBtn.addEventListener('click', ev => { ev.stopPropagation(); void (screenTrack ? stopShare() : startShare()); });
+
+// Ders sırasında cihaz değiştirme (aynı cihaz kontrolü ekranı, ayar olarak)
+devBtn.addEventListener('click', async ev => {
+  ev.stopPropagation();
+  const next = await runLobby({ getMedia, onGesture: unlockAudio, current: media, applySpeaker });
+  if (next === media) return;
+  const old = media;
+  media = next;
+  for (const k of ['audio', 'video'] as const) { // açık/kapalı durumu korunur
+    const was = old?.getTracks().find(t => t.kind === k);
+    if (was) for (const t of next?.getTracks() ?? []) if (t.kind === k) t.enabled = was.enabled;
+  }
+  await rtc?.setLocalMedia(next);
+  old?.getTracks().forEach(t => t.stop());
+  if (!screenTrack) localVideo.srcObject = next;
+  startLocalMeter(next);
+  mediaNote.textContent = '';
+  refreshMediaButtons(); sendMediaState();
+});
+
+let meterCtx: AudioContext | null = null, meterTimer: ReturnType<typeof setInterval> | null = null;
+function startLocalMeter(m: MediaStream | null) {
+  if (meterTimer) clearInterval(meterTimer); meterTimer = null;
+  void meterCtx?.close().catch(() => {}); meterCtx = null;
   const AC = (window as any).AudioContext ?? (window as any).webkitAudioContext;
-  if (!AC || !m.getAudioTracks().length) return;
+  if (!AC || !m?.getAudioTracks().length) return;
   try {
     meterCtx = new AC() as AudioContext;
     const an = meterCtx.createAnalyser(); an.fftSize = 512;
     meterCtx.createMediaStreamSource(m).connect(an);
     const buf = new Uint8Array(an.fftSize), bar = $('micmeter');
-    setInterval(() => {
+    meterTimer = setInterval(() => {
       an.getByteTimeDomainData(buf);
       let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
       bar.style.width = (micOn() ? Math.min(100, peak * 1.6) : 0) + '%';
@@ -157,7 +229,12 @@ setInterval(async () => {
 
 async function startRtc() {
   if (isV) { micBtn.hidden = camBtn.hidden = true; return; }
-  if (cfg.media !== false) media = await getMedia();
+  if (cfg.media !== false) {
+    if (cfg.lobby) media = await runLobby({ getMedia, onGesture: unlockAudio, applySpeaker });
+    else { const r = await getMedia(); media = r.media; mediaNote.textContent = r.note; }
+    devBtn.hidden = !cfg.lobby;
+  }
+  if (cfg.lobby && cfg.media !== false && !media) mediaNote.textContent = 'Kamera ve mikrofon kapalı: karşı taraf sizi göremez ve duyamaz. Cihazlar düğmesinden yeniden deneyebilirsiniz.';
   refreshMediaButtons();
   if (media) { localVideo.srcObject = media; localVideo.muted = true; startLocalMeter(media); }
   let ice = cfg.iceServers ?? [];
@@ -173,12 +250,13 @@ async function startRtc() {
       if (remoteAudio.srcObject !== s) remoteAudio.srcObject = s;
       playRemote();
     },
-    onState: s => { rtcStateEl.textContent = rtcLabel(s); rtcStateEl.dataset.s = s; },
+    onState: s => { rtcStateEl.textContent = rtcLabel(s); rtcStateEl.dataset.s = s; panel.setLive(s === 'connected' || s === 'veri kanalı açık' || (s !== 'failed' && s !== 'disconnected' && !!rtc?.open)); },
     onVideoSuspended: off => { $('notice').textContent = off ? 'Bağlantı zayıf: görüntü kapatıldı, ses sürüyor' : ''; },
   });
   (net as any).rtc = rtc;
   for (const [ev, cb] of handlers) rtc.on(ev, cb);
-  rtc.on('__open', () => { net.send('sync_req', { vector: state.vector, reply: false }); net.send('medya', { role, mic: micOn(), cam: camOn() }); });
+  rtc.on('__open', () => { net.send('sync_req', { vector: state.vector, reply: false }); sendMediaState(); });
+  refreshMediaButtons();
   if (bcUp) rtc.signalUp();
 }
 function rtcLabel(s: string) {
@@ -191,8 +269,9 @@ const listen = (ev: string, cb: (p: any) => void) => { handlers.push([ev, cb]); 
 listen('medya', (p: any) => {
   if (!p || p.role === role) return;
   const who = p.role === 'T' ? 'Öğretmenin' : 'Öğrencinin';
-  const off = [p.mic === false ? 'mikrofonu' : '', p.cam === false ? 'kamerası' : ''].filter(Boolean);
-  peerNote.textContent = off.length ? `${who} ${off.join(' ve ')} kapalı` : '';
+  const off = [p.mic === false ? 'mikrofonu' : '', p.cam === false && !p.screen ? 'kamerası' : ''].filter(Boolean);
+  peerNote.textContent = (p.screen ? `${p.role === 'T' ? 'Öğretmen' : 'Öğrenci'} ekranını paylaşıyor. ` : '') + (off.length ? `${who} ${off.join(' ve ')} kapalı` : '');
+  panel.setRemoteScreen(p.screen === true);
 });
 
 // ---------- çizim ----------
@@ -535,6 +614,8 @@ function bulk(n: number, seed = 9) {
   remoteAudioPlaying: () => !remoteAudio.paused && !!remoteAudio.srcObject,
   soundButton: () => !soundBtn.hidden,
   offersMade: () => rtc?.offersMade ?? 0,
+  videoPanel: () => panel.size(),
+  sharing: () => !!screenTrack,
   reconnects: () => rtc?.reconnects ?? 0,
   lasers: () => lasers.length,
   status: () => $('status').dataset.s,

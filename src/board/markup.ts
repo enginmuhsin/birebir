@@ -27,11 +27,34 @@ export const BOARD_CSS = `
   #peeraudio { font-size: 15px; opacity: .35; }
   #peeraudio[data-on="true"] { opacity: 1; }
   #sesac { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 20; font-size: 18px; padding: 14px 22px; border-radius: 999px; background: #2563eb; color: #fff; border: 0; box-shadow: 0 6px 20px rgba(0,0,0,.25); }
-  #videos { position: fixed; right: 12px; bottom: 12px; display: flex; gap: 8px; z-index: 6; }
-  video { width: 160px; height: 90px; background: #111; border-radius: 8px; object-fit: cover; }
-  #local { width: 96px; height: 54px; align-self: flex-end; }
+  #videos { position: fixed; left: 0; top: 0; width: 240px; aspect-ratio: 16 / 9; z-index: 6; background: #111; border-radius: 10px; overflow: hidden; box-shadow: 0 4px 16px rgba(0,0,0,.3); touch-action: none; cursor: grab; user-select: none; -webkit-user-select: none; }
+  #videos.tam { left: 0 !important; top: 0 !important; width: 100vw !important; height: 100vh; height: 100dvh; aspect-ratio: auto; border-radius: 0; z-index: 30; cursor: default; }
+  #videos video { position: absolute; display: block; background: #111; }
+  #remote { inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #videos[data-size="buyuk"] #remote, #videos.tam #remote, #videos[data-screen="true"] #remote { object-fit: contain; }
+  #local { left: 6px; bottom: 6px; width: 28%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; border: 1px solid rgba(255,255,255,.6); transform: scaleX(-1); z-index: 1; }
+  #local[data-screen="true"] { transform: none; object-fit: contain; }
+  #videos.tam #local { width: min(22%, 240px); left: 12px; bottom: 12px; }
+  #videos[data-live="false"]::after { content: 'Görüşme bekleniyor'; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #d1d5db; font-size: 13px; pointer-events: none; }
+  .vbar { position: absolute; top: 4px; right: 4px; display: flex; gap: 4px; z-index: 2; }
+  .vbar button { min-height: 30px; min-width: 30px; padding: 2px 8px; background: rgba(0,0,0,.55); color: #fff; border: 0; font-size: 15px; }
+  #videos.tam .vbar { top: 12px; right: 12px; } #videos.tam .vbar button { min-height: 44px; min-width: 44px; font-size: 20px; }
+  #vresize { position: absolute; right: 0; bottom: 0; width: 26px; height: 26px; z-index: 2; cursor: nwse-resize; touch-action: none; background: linear-gradient(135deg, transparent 0 55%, rgba(255,255,255,.75) 55% 62%, transparent 62% 72%, rgba(255,255,255,.75) 72% 79%, transparent 79%); }
+  #videos.tam #vresize { display: none; }
+  #lobby { position: fixed; inset: 0; z-index: 40; background: rgba(17,24,39,.72); display: flex; align-items: center; justify-content: center; padding: 12px; }
+  #lobby[hidden] { display: none; }
+  .lobby-card { background: #fff; border-radius: 14px; padding: 16px; width: min(440px, 100%); max-height: 100%; overflow: auto; display: grid; gap: 10px; }
+  .lobby-card h2 { margin: 0; font-size: 18px; }
+  #lbvideo { width: 100%; aspect-ratio: 16 / 9; background: #111; border-radius: 10px; object-fit: cover; transform: scaleX(-1); }
+  .lobby-card label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+  .lobby-card select { font: inherit; font-size: 14px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); }
+  .lbmeter { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+  .lbmeter .meter { flex: 1; height: 10px; border-radius: 5px; }
+  #lbmeter { display: block; height: 100%; width: 0; background: #16a34a; transition: width .1s; }
+  #lbnote { margin: 0; color: #b91c1c; font-size: 13px; } #lbnote:empty { display: none; }
+  .lbbtns { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+  #lbjoin { background: var(--accent); color: #fff; border-color: var(--accent); font-size: 15px; padding: 8px 18px; }
   @media (max-width: 500px) {
-    video { width: 112px; height: 63px; } #local { width: 64px; height: 36px; }
     #toolbar { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
     #toolbar > * { flex: 0 0 auto; }
   }
@@ -74,11 +97,28 @@ export const BOARD_HTML = `<header>
     <button id="pen" class="t-only"></button>
     <button id="mic">Mikrofon</button><span class="meter" aria-hidden="true"><span id="micmeter"></span></span>
     <button id="cam">Kamera</button>
+    <button id="share" hidden>Ekran paylaş</button>
+    <button id="devices" hidden>Cihazlar</button>
     <button id="leave">Dersten çık</button>
   </div>
 </header>
 <main><div class="stack" id="wrap"><canvas id="bg"></canvas><canvas id="ink"></canvas></div></main>
-<div id="videos"><video id="remote" autoplay playsinline muted></video><video id="local" autoplay playsinline muted></video></div>
+<div id="videos" data-live="false" data-size="kucuk">
+  <video id="remote" autoplay playsinline muted></video>
+  <video id="local" autoplay playsinline muted></video>
+  <div class="vbar"><button id="vbig" aria-label="Görüntüyü büyüt">⤢</button><button id="vfull" aria-label="Tam ekran">⛶</button></div>
+  <div id="vresize" aria-hidden="true" title="Boyutu değiştirmek için sürükleyin"></div>
+</div>
+<div id="lobby" hidden><div class="lobby-card" role="dialog" aria-labelledby="lbtitle">
+  <h2 id="lbtitle">Derse girmeden önce</h2>
+  <video id="lbvideo" autoplay playsinline muted></video>
+  <div class="lbmeter">Mikrofon <span class="meter"><span id="lbmeter"></span></span></div>
+  <label>Kamera <select id="lbcam"></select></label>
+  <label>Mikrofon <select id="lbmic"></select></label>
+  <label id="lbspkrow">Hoparlör <select id="lbspk"></select></label>
+  <p id="lbnote" role="alert"></p>
+  <div class="lbbtns"><button id="lbtest">🔊 Hoparlörü dene</button><button id="lbcancel" hidden>Vazgeç</button><button id="lbjoin">Derse katıl</button></div>
+</div></div>
 <audio id="remoteAudio" autoplay playsinline></audio>
 <button id="sesac" hidden>🔊 Sesi açmak için dokunun</button>`;
 

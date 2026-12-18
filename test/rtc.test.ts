@@ -36,6 +36,13 @@ class FakePc {
   }
   addTransceiver(kind: string, o: any) { this.kinds.push({ kind, dir: o.direction }); }
   getSenders() { return []; }
+  getTransceivers() {
+    return this.kinds.map(k => ({
+      get currentDirection() { return k.dir; }, set direction(d: string) { k.dir = d; },
+      receiver: { track: { kind: k.kind } },
+      sender: { get track() { return k.track ?? null; }, replaceTrack: async (t: any) => { k.track = t; } },
+    }));
+  }
   createDataChannel(label: string) { const d = new FakeDc(label); this.channels.push(d); this.offerer = true; return d; }
   async createOffer() { return { type: 'offer', sdp: JSON.stringify({ id: this.id, m: this.kinds.map(k => ({ kind: k.kind, send: !!k.track })), dc: this.channels.map(c => c.label) }) }; }
   async createAnswer() { const r = JSON.parse(this.remoteDescription.sdp); return { type: 'answer', sdp: JSON.stringify({ id: this.id, m: r.m.map((m: any) => ({ kind: m.kind, send: !!this.kinds.find(k => k.kind === m.kind && k.track) })), dc: [] }) }; }
@@ -184,4 +191,40 @@ test('öğretmen sayfası yeni açılınca öğrenci hemen yeniden merhaba der',
   T.signalUp();
   await run(3000);
   assert.equal(T.open, true); assert.equal(S.open, true);
+}));
+
+test('ekran paylaşımı kameranın yerine geçer, yeniden bağlanınca da sürer, bitince kameraya döner', withTimers(async () => {
+  ICE_MS = 300;
+  const n = link(100);
+  const tm = media(['audio', 'video']);
+  const T = mkLink(n.T, 'T', tm, []), S = mkLink(n.S, 'S', media(['audio']), []);
+  T.signalUp(); S.signalUp();
+  await run(3000);
+  assert.equal(T.open, true);
+  const screen = { kind: 'video', id: 'ekran', enabled: true };
+  await T.setVideoTrack(screen as any, true);
+  const vid = (pc: any) => pc.kinds.find((k: any) => k.kind === 'video')?.track;
+  assert.equal(vid(T.pc), screen, 'gönderilen görüntü ekran olmalı');
+  // bağlantı kopsun: yeni bağlantıda da ekran gitmeli
+  const spc = [...pcs.values()].find(p => !p.offerer && p.connectionState === 'connected')!;
+  spc.close();
+  await run(12000);
+  assert.equal(T.open, true);
+  assert.equal(vid(T.pc), screen, 'yeniden bağlanınca da ekran gitmeli');
+  await T.setVideoTrack(null, false);
+  assert.equal(vid(T.pc)?.id, 'video', 'paylaşım bitince kamera');
+}));
+
+test('kamerası olmayan öğrencinin görüntü satırı da açık kalır (sonradan ekran paylaşabilsin)', withTimers(async () => {
+  ICE_MS = 300;
+  const n = link(100);
+  const T = mkLink(n.T, 'T', media(['audio', 'video']), []), S = mkLink(n.S, 'S', media(['audio']), []);
+  T.signalUp(); S.signalUp();
+  await run(3000);
+  assert.equal(S.open, true);
+  const v = (S.pc as any).kinds.find((k: any) => k.kind === 'video');
+  assert.equal(v.dir, 'sendrecv');
+  const screen = { kind: 'video', id: 'ekran' };
+  await S.setVideoTrack(screen as any, true);
+  assert.equal(v.track, screen);
 }));
