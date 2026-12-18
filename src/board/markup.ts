@@ -7,7 +7,7 @@ export const BOARD_CSS = `
   .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 12px; font-size: 14px; }
   .pill { padding: 2px 8px; border-radius: 999px; background: #fde68a; font-size: 12px; }
   #status[data-s="bagli"], #rtc[data-s="connected"], #rtc[data-s="veri kanalı açık"] { background: #bbf7d0; }
-  #status[data-s="kopuk"], #rtc[data-s="failed"], #rtc[data-s="disconnected"] { background: #fecaca; }
+  #status[data-s="kopuk"], #rtc[data-s="failed"], #rtc[data-s="disconnected"], #rtc[data-s="engel"], #rtc[data-s="engel-role"] { background: #fecaca; }
   button { font: inherit; font-size: 13px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; cursor: pointer; min-height: 36px; }
   button[aria-pressed="true"] { border-color: var(--accent); background: #eff6ff; color: #1e40af; }
   button:disabled { opacity: .4; cursor: not-allowed; }

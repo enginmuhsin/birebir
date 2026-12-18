@@ -108,6 +108,27 @@ export function setupVideoPanel(): VideoPanel {
 }
 
 // ---------- cihazlar ----------
+/**
+ * Kamera adına bakarak puan verir. Windows'un "bağlı kamera" (Phone Link) özelliği telefonu sanal kamera olarak
+ * ekler ve sistem bazen onu varsayılan yapar; ilk açılışta bilgisayarın kendi kamerası tercih edilir.
+ */
+export function cameraScore(label: string): number {
+  const l = label.toLowerCase();
+  if (/virtual|sanal|phone|telefon|link|mobil|galaxy|iphone|pixel|redmi|xiaomi|huawei|oppo|android|droidcam|iriun|epoccam|camo\b|obs|manycam|xsplit|snap camera|broadcast/.test(l)) return -10;
+  if (/integrated|built-?in|dahili|tümleşik|tumlesik|webcam|facetime|usb|lifecam|logitech|hd camera|hd kamera/.test(l)) return 5;
+  return 0;
+}
+/** Seçim yapılmamışken kullanılacak kamera: puanı en yüksek olan (eşitlikte sistemdeki sıra korunur). */
+export function bestCamera(devs: Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>[]): string | undefined {
+  let best: { id: string; score: number } | undefined;
+  for (const d of devs) {
+    if (d.kind !== 'videoinput' || !d.deviceId) continue;
+    const score = cameraScore(d.label);
+    if (!best || score > best.score) best = { id: d.deviceId, score };
+  }
+  return best?.id;
+}
+
 export interface DeviceChoice { mic?: string; cam?: string; speaker?: string }
 const DEV_KEY = 'birebir.cihazlar';
 export function savedDevices(): DeviceChoice {
