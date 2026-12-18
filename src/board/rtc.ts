@@ -9,6 +9,7 @@ export interface RtcOptions {
   role: 'T' | 'S';
   iceServers: RTCIceServer[];
   media: MediaStream | null;
+  /** Karşı tarafın ses ve görüntü izleri tek bir akışta toplanır; her yeni iz geldiğinde çağrılır. */
   onRemoteStream: (s: MediaStream) => void;
   onState: (s: string) => void;
   /** Bant genişliği düşünce görüntü kapatıldı/açıldı bildirimi. */
@@ -17,6 +18,12 @@ export interface RtcOptions {
 
 type Handler = (payload: any) => void;
 
+/** Öğrencinin 'merhaba' tekrarı; teklif geldikten sonra bu süre boyunca yeniden merhaba demez. */
+export const HELLO_EVERY_MS = 3000;
+export const OFFER_PATIENCE_MS = 15000;
+/** Öğretmen, son teklifinden bu süre geçmeden gelen merhabaları yok sayar (bağlantı başarısız değilse). */
+export const REOFFER_GUARD_MS = 10000;
+
 export class RtcLink {
   pc: RTCPeerConnection | null = null;
   board: RTCDataChannel | null = null;
@@ -24,11 +31,20 @@ export class RtcLink {
   private handlers = new Map<string, Handler[]>();
   private helloTimer: ReturnType<typeof setInterval> | null = null;
   private generation = 0;
+  private remoteGen = 0;
   private videoSuspended = false;
+  /** Öğrenci: son teklifin geldiği an. Öğretmen: son teklifin gönderildiği an. */
+  private lastOfferAt = 0;
+  /** Uzak açıklama kurulmadan gelen ICE adayları (nesil numarasıyla). */
+  private pendingIce: { gen: number; c: RTCIceCandidateInit }[] = [];
+  /** Sinyaller sırayla işlenir: bir teklif bitmeden gelen aday ya da yanıt beklemede kalır. */
+  private chain: Promise<void> = Promise.resolve();
+  private remoteStream: MediaStream | null = null;
   reconnects = 0;
+  offersMade = 0;
 
-  constructor(private signal: Transport, private o: RtcOptions) {
-    signal.on('rtc', m => this.onSignal(m));
+  constructor(private signal: Transport, private o: RtcOptions, private now: () => number = () => Date.now()) {
+    signal.on('rtc', m => { this.chain = this.chain.then(() => this.onSignal(m)); });
     setInterval(() => this.watchBandwidth(), 2000);
   }
 
@@ -40,79 +56,149 @@ export class RtcLink {
   /** Sinyal kanalı bağlanınca çağrılır. */
   signalUp() {
     if (this.o.role === 'S') this.sayHello();
+    // Öğretmen sayfası yeni açıldıysa öğrenci eski bağlantıyı beklemeden yeniden merhaba desin
+    else if (!this.open) this.signal.send('rtc', { k: 'restart' });
   }
+
+  /** Test ve tanı: sıradaki sinyallerin işlenmesini bekle. */
+  settled() { return this.chain; }
 
   private sayHello() {
     if (this.helloTimer) return;
-    const hello = () => { if (this.open) { clearInterval(this.helloTimer!); this.helloTimer = null; return; } this.signal.send('rtc', { k: 'hello' }); };
+    const hello = () => {
+      if (this.open) { clearInterval(this.helloTimer!); this.helloTimer = null; return; }
+      // Teklif yeni geldiyse kurulmasına fırsat ver; her merhaba öğretmene bağlantıyı baştan kurdurur.
+      if (this.now() - this.lastOfferAt < OFFER_PATIENCE_MS) return;
+      this.signal.send('rtc', { k: 'hello' });
+    };
     hello();
-    this.helloTimer = setInterval(hello, 3000);
+    this.helloTimer = setInterval(hello, HELLO_EVERY_MS);
   }
 
   private newPc(): RTCPeerConnection {
     this.pc?.close();
     const gen = ++this.generation;
+    this.pendingIce = [];
     const pc = new RTCPeerConnection({ iceServers: this.o.iceServers });
     this.pc = pc;
-    pc.onicecandidate = e => { if (e.candidate && gen === this.generation) this.signal.send('rtc', { k: 'ice', gen, c: e.candidate.toJSON() }); };
-    pc.ontrack = e => this.o.onRemoteStream(e.streams[0] ?? new MediaStream([e.track]));
+    const remote = this.remoteStream = new MediaStream();
+    // Adaylar her zaman öğretmenin nesil numarasıyla gider (öğrenci sayfayı yenileyince kendi sayacı sıfırlanır).
+    const sigGen = this.o.role === 'T' ? gen : this.remoteGen;
+    pc.onicecandidate = e => { if (e.candidate && gen === this.generation) this.signal.send('rtc', { k: 'ice', gen: sigGen, c: e.candidate.toJSON() }); };
+    pc.ontrack = e => {
+      if (gen !== this.generation) return;
+      // Ses ve görüntü her zaman aynı akışta toplansın (msid'siz izler de dahil)
+      for (const t of remote.getTracks()) if (t.kind === e.track.kind && t !== e.track) remote.removeTrack(t);
+      if (!remote.getTracks().includes(e.track)) remote.addTrack(e.track);
+      this.o.onRemoteStream(remote);
+    };
     pc.onconnectionstatechange = () => {
       if (gen !== this.generation) return;
       this.o.onState(pc.connectionState);
+      if (pc.connectionState === 'connected') void this.tuneSenders(pc);
       if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-        // 3 sn içinde kendiliğinden düzelmezse sıfırdan kur
+        // kendiliğinden düzelmezse sıfırdan kur (failed hemen, disconnected 3 sn sonra)
+        const wait = pc.connectionState === 'failed' ? 0 : 3000;
         setTimeout(() => {
           if (gen === this.generation && pc.connectionState !== 'connected') {
             this.reconnects++;
+            this.lastOfferAt = 0;
             if (this.o.role === 'S') this.sayHello(); else this.signal.send('rtc', { k: 'restart' });
           }
-        }, 3000);
+        }, wait);
       }
     };
     pc.ondatachannel = e => this.attach(e.channel);
-    if (this.o.media) for (const t of this.o.media.getTracks()) {
-      const sender = pc.addTrack(t, this.o.media);
-      // ses öncelikli; görüntü 360p / 500 kbps sınırında
-      const p = sender.getParameters();
-      if (!p.encodings?.length) p.encodings = [{}];
-      if (t.kind === 'audio') { p.encodings[0].priority = 'high'; p.encodings[0].networkPriority = 'high'; }
-      else { p.encodings[0].maxBitrate = 500_000; p.encodings[0].priority = 'low'; (p as any).degradationPreference = 'maintain-framerate'; }
-      sender.setParameters(p).catch(() => { /* bağlantıdan önce bazı tarayıcılar reddeder; bağlanınca yeniden denenir */ });
-    }
     return pc;
+  }
+
+  /**
+   * Yerel izleri ekler. Öğretmen (teklif veren) yerel izi olmasa bile ses ve görüntü için birer alıcı açar;
+   * yoksa teklifte o tür için satır olmaz ve öğrencinin sesi hiç gönderilemez.
+   */
+  private addLocalMedia(pc: RTCPeerConnection) {
+    const m = this.o.media;
+    for (const kind of ['audio', 'video'] as const) {
+      const track = m?.getTracks().find(t => t.kind === kind);
+      if (track) pc.addTrack(track, m!);
+      else if (this.o.role === 'T') pc.addTransceiver(kind, { direction: 'recvonly' });
+    }
+  }
+
+  /** Ses öncelikli; görüntü 360p / 500 kbps sınırında. Bağlantıdan önce bazı tarayıcılar reddettiği için bağlanınca da uygulanır. */
+  private async tuneSenders(pc: RTCPeerConnection) {
+    for (const sender of pc.getSenders()) {
+      const t = sender.track; if (!t) continue;
+      try {
+        const p = sender.getParameters();
+        if (!p.encodings?.length) continue;
+        if (t.kind === 'audio') { p.encodings[0].priority = 'high'; p.encodings[0].networkPriority = 'high'; }
+        else { p.encodings[0].maxBitrate = 500_000; p.encodings[0].priority = 'low'; (p as any).degradationPreference = 'maintain-framerate'; }
+        await sender.setParameters(p);
+      } catch { /* desteklemeyen tarayıcı: varsayılanla devam */ }
+    }
   }
 
   private attach(ch: RTCDataChannel) {
     if (ch.label === 'board') this.board = ch; else this.laser = ch;
-    ch.onopen = () => { if (ch.label === 'board') { this.emit('__open', null); this.o.onState('veri kanalı açık'); } };
-    ch.onclose = () => { if (ch.label === 'board') { this.emit('__close', null); if (this.o.role === 'S') this.sayHello(); } };
+    ch.onopen = () => { if (ch.label === 'board' && ch === this.board) { this.emit('__open', null); this.o.onState('veri kanalı açık'); } };
+    ch.onclose = () => { if (ch.label === 'board' && ch === this.board) { this.emit('__close', null); if (this.o.role === 'S') { this.lastOfferAt = 0; this.sayHello(); } } };
     ch.onmessage = ev => { const m = JSON.parse(ev.data); this.emit(m.e, m.p); };
   }
 
   private async offer() {
     const pc = this.newPc();
+    this.offersMade++;
+    this.lastOfferAt = this.now();
+    this.addLocalMedia(pc);
     this.attach(pc.createDataChannel('board', { ordered: true }));
     this.attach(pc.createDataChannel('laser', { ordered: false, maxRetransmits: 0 }));
     await pc.setLocalDescription(await pc.createOffer());
     this.signal.send('rtc', { k: 'offer', gen: this.generation, sdp: pc.localDescription });
   }
 
-  private remoteGen = 0;
+  /** Öğretmen: gelen merhabaya yeni teklifle mi cevap verilmeli? */
+  private shouldOffer(): boolean {
+    const pc = this.pc;
+    if (!pc) return true;
+    const st = pc.connectionState;
+    if (st === 'failed' || st === 'closed' || st === 'disconnected') return true;
+    // Öğrenci merhaba diyorsa veri kanalı onda açık değildir: sayfayı yenilemiş ya da bağlantı kopmuştur.
+    // Ama az önce teklif yaptıysak (kurulum sürüyor) her merhabada baştan başlamayalım.
+    return this.now() - this.lastOfferAt >= REOFFER_GUARD_MS;
+  }
+
+  private async flushIce(gen: number) {
+    const pc = this.pc; if (!pc?.remoteDescription) return;
+    const ready = this.pendingIce.filter(x => x.gen === gen);
+    this.pendingIce = this.pendingIce.filter(x => x.gen > gen);
+    for (const x of ready) await pc.addIceCandidate(x.c).catch(e => console.warn('rtc ice', e));
+  }
+
   private async onSignal(m: any) {
     try {
-      if (m.k === 'hello' && this.o.role === 'T') await this.offer();
-      else if (m.k === 'restart' && this.o.role === 'S') this.sayHello();
+      if (m.k === 'hello' && this.o.role === 'T') { if (this.shouldOffer()) await this.offer(); }
+      else if (m.k === 'restart' && this.o.role === 'S') { if (!this.open) { this.lastOfferAt = 0; this.sayHello(); } }
       else if (m.k === 'offer' && this.o.role === 'S') {
-        const pc = this.newPc();
+        if (m.gen === this.remoteGen && this.pc && this.pc.connectionState !== 'failed') return; // aynı teklif ikinci kez
+        this.lastOfferAt = this.now();
         this.remoteGen = m.gen;
+        const keep = this.pendingIce.filter(x => x.gen === m.gen);
+        const pc = this.newPc();
+        this.pendingIce = keep;
         await pc.setRemoteDescription(m.sdp);
+        this.addLocalMedia(pc); // teklifin satırlarını yeniden kullanır (sendrecv olur)
         await pc.setLocalDescription(await pc.createAnswer());
         this.signal.send('rtc', { k: 'answer', gen: m.gen, sdp: pc.localDescription });
-      } else if (m.k === 'answer' && this.o.role === 'T' && m.gen === this.generation) {
-        await this.pc!.setRemoteDescription(m.sdp);
-      } else if (m.k === 'ice' && this.pc) {
+        await this.flushIce(m.gen);
+      } else if (m.k === 'answer' && this.o.role === 'T' && m.gen === this.generation && this.pc?.signalingState === 'have-local-offer') {
+        await this.pc.setRemoteDescription(m.sdp);
+        await this.flushIce(m.gen);
+      } else if (m.k === 'ice') {
         const mine = this.o.role === 'T' ? this.generation : this.remoteGen;
-        if (m.gen === mine) await this.pc.addIceCandidate(m.c);
+        if (m.gen < mine) return; // eski bağlantının adayı
+        if (m.gen === mine && this.pc?.remoteDescription) await this.pc.addIceCandidate(m.c);
+        else this.pendingIce.push({ gen: m.gen, c: m.c }); // teklif/yanıt henüz işlenmedi: sakla
       }
     } catch (e) { console.warn('rtc', e); }
   }
@@ -145,13 +231,17 @@ export class RtcLink {
   }
 
   async stats() {
-    const out = { audioIn: 0, videoIn: 0, framesDecoded: 0, rtt: 0, relay: false };
+    const out = { audioIn: 0, audioLevel: 0, videoIn: 0, framesDecoded: 0, audioOut: 0, rtt: 0, relay: false };
     if (!this.pc) return out;
-    (await this.pc.getStats()).forEach(r => {
-      if (r.type === 'inbound-rtp' && r.kind === 'audio') out.audioIn = r.bytesReceived;
+    const st = await this.pc.getStats();
+    let pairLocal = '';
+    st.forEach(r => {
+      if (r.type === 'inbound-rtp' && r.kind === 'audio') { out.audioIn = r.bytesReceived; out.audioLevel = r.audioLevel ?? 0; }
       if (r.type === 'inbound-rtp' && r.kind === 'video') { out.videoIn = r.bytesReceived; out.framesDecoded = r.framesDecoded ?? 0; }
-      if (r.type === 'candidate-pair' && r.nominated) out.rtt = r.currentRoundTripTime ?? 0;
+      if (r.type === 'outbound-rtp' && r.kind === 'audio') out.audioOut = r.bytesSent;
+      if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') { out.rtt = r.currentRoundTripTime ?? 0; pairLocal = r.localCandidateId; }
     });
+    st.forEach(r => { if (r.id === pairLocal && r.candidateType === 'relay') out.relay = true; });
     return out;
   }
 }

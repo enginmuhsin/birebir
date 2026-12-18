@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Birebir ders platformu - Aşama 0",
   "scripts": {
-    "test": "tsx --test test/protocol.test.ts test/giris.test.ts",
+    "test": "tsx --test test/protocol.test.ts test/giris.test.ts test/rtc.test.ts",
     "build": "esbuild proto/src/entry.ts --bundle --format=iife --target=es2020 --minify --sourcemap --outfile=proto/dist/app.js && mkdir -p proto/dist/pdfjs && cp node_modules/pdfjs-dist/build/pdf.min.mjs node_modules/pdfjs-dist/build/pdf.worker.min.mjs proto/dist/pdfjs/",
     "serve": "node proto/server.mjs",
     "measure": "npm run build && node proto/measure.mjs",

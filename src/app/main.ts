@@ -231,6 +231,7 @@ async function dersOdasi(id: string, b: api.Ben) {
   runBoard($('#tahta'), {
     role, lesson: id, t0: Date.parse(d.baslangic), signal,
     iceServers: api.cfg.iceServers,
+    getIceServers: () => api.turnSunuculari(token),
     media: !new URLSearchParams(location.search).has('medyasiz'),
     uploadPage: async (png, i) => {
       const yol = `${id}/sayfa-${Date.now()}-${i}.png`;
