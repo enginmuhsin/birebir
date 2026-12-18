@@ -40,6 +40,9 @@ export class RtcLink {
   /** Sinyaller sırayla işlenir: bir teklif bitmeden gelen aday ya da yanıt beklemede kalır. */
   private chain: Promise<void> = Promise.resolve();
   private remoteStream: MediaStream | null = null;
+  /** Ekran paylaşımı sürerken kameranın yerine gönderilen iz (yeniden bağlanınca da kullanılır). */
+  private videoOverride: MediaStreamTrack | null = null;
+  private screen = false;
   reconnects = 0;
   offersMade = 0;
 
@@ -119,9 +122,44 @@ export class RtcLink {
   private addLocalMedia(pc: RTCPeerConnection) {
     const m = this.o.media;
     for (const kind of ['audio', 'video'] as const) {
-      const track = m?.getTracks().find(t => t.kind === kind);
-      if (track) pc.addTrack(track, m!);
-      else if (this.o.role === 'T') pc.addTransceiver(kind, { direction: 'recvonly' });
+      const track = kind === 'video' && this.videoOverride ? this.videoOverride : m?.getTracks().find(t => t.kind === kind);
+      if (track) pc.addTrack(track, ...(m ? [m] : []));
+      else if (this.o.role === 'T') pc.addTransceiver(kind, { direction: kind === 'video' ? 'sendrecv' : 'recvonly' });
+      else if (kind === 'video') {
+        // Kamerası olmayan öğrenci de sonradan ekran paylaşabilsin: görüntü satırı gönder-al olarak açık kalır
+        const tr = this.transceiver(pc, 'video'); if (tr) tr.direction = 'sendrecv';
+      }
+    }
+  }
+
+  private transceiver(pc: RTCPeerConnection, kind: 'audio' | 'video'): RTCRtpTransceiver | undefined {
+    return pc.getTransceivers?.().find(t => t.currentDirection !== 'stopped' && t.receiver.track?.kind === kind);
+  }
+
+  /** Ekran paylaşımını başlatır (iz verilirse) ya da kameraya döner (null). Bağlantıyı yeniden kurmaz. */
+  async setVideoTrack(track: MediaStreamTrack | null, screen: boolean) {
+    this.videoOverride = track; this.screen = screen;
+    const pc = this.pc; if (!pc) return;
+    const tr = this.transceiver(pc, 'video'); if (!tr) return;
+    await tr.sender.replaceTrack(track ?? this.o.media?.getVideoTracks()[0] ?? null).catch(e => console.warn('rtc paylaşım', e));
+    await this.tuneSenders(pc);
+  }
+
+  /** Ders sırasında kamera/mikrofon değişti: izler yeniden bağlanmadan değiştirilir. */
+  async setLocalMedia(m: MediaStream | null) {
+    this.o.media = m;
+    const pc = this.pc; if (!pc) return;
+    let renegotiate = false;
+    for (const kind of ['audio', 'video'] as const) {
+      if (kind === 'video' && this.videoOverride) continue;
+      const tr = this.transceiver(pc, kind), t = m?.getTracks().find(x => x.kind === kind) ?? null;
+      if (!tr) { if (t) renegotiate = true; continue; }
+      if (t && (tr.currentDirection === 'recvonly' || tr.currentDirection === 'inactive')) renegotiate = true;
+      await tr.sender.replaceTrack(t).catch(e => console.warn('rtc cihaz', e));
+    }
+    if (renegotiate) { // önceden hiç olmayan bir aygıt eklendi: bağlantıyı bu izlerle yeniden kur
+      this.lastOfferAt = 0;
+      if (this.o.role === 'T') await this.offer(); else this.signal.send('rtc', { k: 'hello' });
     }
   }
 
@@ -133,6 +171,7 @@ export class RtcLink {
         const p = sender.getParameters();
         if (!p.encodings?.length) continue;
         if (t.kind === 'audio') { p.encodings[0].priority = 'high'; p.encodings[0].networkPriority = 'high'; }
+        else if (this.screen) { p.encodings[0].maxBitrate = 1_200_000; p.encodings[0].priority = 'low'; (p as any).degradationPreference = 'maintain-resolution'; }
         else { p.encodings[0].maxBitrate = 500_000; p.encodings[0].priority = 'low'; (p as any).degradationPreference = 'maintain-framerate'; }
         await sender.setParameters(p);
       } catch { /* desteklemeyen tarayıcı: varsayılanla devam */ }

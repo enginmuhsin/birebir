@@ -233,6 +233,7 @@ async function dersOdasi(id: string, b: api.Ben) {
     iceServers: api.cfg.iceServers,
     getIceServers: () => api.turnSunuculari(token),
     media: !new URLSearchParams(location.search).has('medyasiz'),
+    lobby: !api.cfg.testSignalUrl,
     uploadPage: async (png, i) => {
       const yol = `${id}/sayfa-${Date.now()}-${i}.png`;
       await api.dosyaYukle(yol, await png.arrayBuffer(), 'image/png');
