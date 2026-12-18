@@ -20,6 +20,8 @@ export interface BoardConfig {
   signal: Transport;
   media?: boolean;
   iceServers?: RTCIceServer[];
+  /** Kısa ömürlü TURN bilgisi gibi açılışta alınan ICE sunucuları; hata ya da boş dönerse iceServers kullanılır. */
+  getIceServers?: () => Promise<RTCIceServer[] | null>;
   net?: 'auto' | 'bc';
   nocache?: boolean;
   batchMs?: number;
@@ -55,37 +57,143 @@ const rtcStateEl = $('rtc');
 let rtc: RtcLink | null = null;
 const net = new HybridTransport(bc, null, cfg.net ?? 'auto');
 
-async function startRtc() {
-  if (isV) return;
-  let media: MediaStream | null = null;
-  if (cfg.media !== false) {
-    try {
-      media = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 15, max: 20 } },
-      });
-    } catch {
-      try { media = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { media = null; }
-    }
+const remoteAudio = $<HTMLAudioElement>('remoteAudio');
+const soundBtn = $<HTMLButtonElement>('sesac');
+const mediaNote = $('medianotice');
+let media: MediaStream | null = null;
+
+/** Mesajlaşma uygulamalarının kendi içindeki tarayıcılar çoğu zaman kamera/mikrofon izni vermez. */
+function inAppBrowser(): boolean {
+  return /Instagram|FBAN|FBAV|FB_IAB|FBIOS|Line\/|MicroMessenger|; wv\)|Snapchat|TikTok|musical_ly/i.test(navigator.userAgent);
+}
+function mediaError(e: any): string {
+  const n = e?.name ?? '';
+  if (n === 'NotAllowedError' || n === 'SecurityError') return 'Kamera ve mikrofon izni verilmedi. Adres çubuğundaki kilit simgesinden izin verip sayfayı yenileyin.';
+  if (n === 'NotFoundError' || n === 'OverconstrainedError') return 'Bu cihazda kamera ya da mikrofon bulunamadı.';
+  if (n === 'NotReadableError' || n === 'AbortError') return 'Kamera ya da mikrofon başka bir uygulamada açık (Zoom, Teams, WhatsApp görüşmesi?). Onu kapatıp sayfayı yenileyin.';
+  return 'Kamera ve mikrofon açılamadı.';
+}
+async function getMedia(): Promise<MediaStream | null> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    mediaNote.textContent = inAppBrowser()
+      ? 'Bu uygulamanın içindeki tarayıcı kamera ve mikrofonu açamıyor. Bağlantıyı Chrome ya da Safari\'de açın.'
+      : 'Bu tarayıcı kamera ve mikrofonu açamıyor. Chrome ya da Safari ile deneyin.';
+    return null;
   }
-  if (media) { localVideo.srcObject = media; localVideo.muted = true; }
+  const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  const video = { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 15, max: 20 } };
+  let firstErr: any;
+  for (const c of [{ audio, video }, { audio }, { video }] as MediaStreamConstraints[]) {
+    try {
+      const m = await navigator.mediaDevices.getUserMedia(c);
+      if (!c.video) mediaNote.textContent = 'Kamera açılamadı; yalnız sesle devam ediliyor. ' + mediaError(firstErr);
+      else if (!c.audio) mediaNote.textContent = 'Mikrofon açılamadı! Karşı taraf sizi duyamaz. ' + mediaError(firstErr);
+      return m;
+    } catch (e) { firstErr ??= e; if ((e as any)?.name === 'NotAllowedError') break; }
+  }
+  mediaNote.textContent = mediaError(firstErr) + (inAppBrowser() ? ' Bağlantıyı Chrome ya da Safari\'de açmak çoğu zaman çözer.' : '');
+  return null;
+}
+
+/** Karşı tarafın sesi ayrı bir <audio> öğesinden çalınır; tarayıcı dokunmadan çalmaya izin vermezse "Sesi aç" düğmesi çıkar. */
+function playRemote() {
+  if (!remoteAudio.srcObject) return;
+  void remoteVideo.play().catch(() => {});
+  if (!remoteAudio.paused) { soundBtn.hidden = true; return; }
+  remoteAudio.play().then(() => { soundBtn.hidden = true; }).catch(() => { soundBtn.hidden = false; });
+}
+soundBtn.addEventListener('click', ev => { ev.stopPropagation(); playRemote(); void meterCtx?.resume(); });
+// Odada herhangi bir dokunuş da sesi açar (tarayıcının "kullanıcı etkileşimi" şartı)
+for (const ev of ['pointerdown', 'keydown', 'touchend']) document.addEventListener(ev, () => { if (remoteAudio.paused) playRemote(); void meterCtx?.resume(); }, { capture: true });
+
+// ---------- mikrofon / kamera düğmeleri ve ses göstergeleri ----------
+const micBtn = $<HTMLButtonElement>('mic');
+const camBtn = $<HTMLButtonElement>('cam');
+const peerNote = $('peermedia');
+function setTrack(kind: 'audio' | 'video', on: boolean) {
+  for (const t of media?.getTracks() ?? []) if (t.kind === kind) t.enabled = on;
+  refreshMediaButtons();
+  net.send('medya', { role, mic: micOn(), cam: camOn() });
+}
+const micOn = () => !!media?.getAudioTracks().some(t => t.enabled && t.readyState === 'live');
+const camOn = () => !!media?.getVideoTracks().some(t => t.enabled && t.readyState === 'live');
+function refreshMediaButtons() {
+  const hasA = !!media?.getAudioTracks().length, hasV = !!media?.getVideoTracks().length;
+  micBtn.disabled = !hasA; camBtn.disabled = !hasV;
+  micBtn.textContent = !hasA ? 'Mikrofon yok' : micOn() ? 'Mikrofon açık' : 'Mikrofon kapalı';
+  camBtn.textContent = !hasV ? 'Kamera yok' : camOn() ? 'Kamera açık' : 'Kamera kapalı';
+  micBtn.setAttribute('aria-pressed', String(micOn())); camBtn.setAttribute('aria-pressed', String(camOn()));
+  micBtn.dataset.off = String(hasA && !micOn()); camBtn.dataset.off = String(hasV && !camOn());
+}
+micBtn.addEventListener('click', ev => { ev.stopPropagation(); setTrack('audio', !micOn()); });
+camBtn.addEventListener('click', ev => { ev.stopPropagation(); setTrack('video', !camOn()); });
+
+let meterCtx: AudioContext | null = null;
+function startLocalMeter(m: MediaStream) {
+  const AC = (window as any).AudioContext ?? (window as any).webkitAudioContext;
+  if (!AC || !m.getAudioTracks().length) return;
+  try {
+    meterCtx = new AC() as AudioContext;
+    const an = meterCtx.createAnalyser(); an.fftSize = 512;
+    meterCtx.createMediaStreamSource(m).connect(an);
+    const buf = new Uint8Array(an.fftSize), bar = $('micmeter');
+    setInterval(() => {
+      an.getByteTimeDomainData(buf);
+      let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+      bar.style.width = (micOn() ? Math.min(100, peak * 1.6) : 0) + '%';
+    }, 120);
+  } catch { meterCtx = null; }
+}
+let lastAudioIn = 0;
+setInterval(async () => {
+  const st = await rtc?.stats(); if (!st) return;
+  const flowing = st.audioIn > lastAudioIn; lastAudioIn = st.audioIn;
+  const ear = $('peeraudio');
+  ear.hidden = !rtc?.pc || rtc.pc.connectionState !== 'connected';
+  ear.dataset.on = String(flowing && st.audioLevel > 0.01);
+  ear.title = flowing ? (remoteAudio.paused ? 'Ses geliyor ama çalınmıyor: Sesi aç düğmesine dokunun' : 'Karşı tarafın sesi geliyor') : 'Karşı taraftan ses gelmiyor';
+  if (flowing && remoteAudio.paused) soundBtn.hidden = false;
+}, 1000);
+
+async function startRtc() {
+  if (isV) { micBtn.hidden = camBtn.hidden = true; return; }
+  if (cfg.media !== false) media = await getMedia();
+  refreshMediaButtons();
+  if (media) { localVideo.srcObject = media; localVideo.muted = true; startLocalMeter(media); }
+  let ice = cfg.iceServers ?? [];
+  if (cfg.getIceServers) {
+    try { const got = await cfg.getIceServers(); if (got?.length) ice = got; } catch (e) { console.warn('ice sunucuları alınamadı', e); }
+  }
   rtc = new RtcLink(bc, {
     role: role as 'T' | 'S',
-    iceServers: cfg.iceServers ?? [],
+    iceServers: ice,
     media,
-    onRemoteStream: s => { if (remoteVideo.srcObject !== s) remoteVideo.srcObject = s; },
-    onState: s => { rtcStateEl.textContent = s; rtcStateEl.dataset.s = s; },
+    onRemoteStream: s => {
+      if (remoteVideo.srcObject !== s) remoteVideo.srcObject = s;
+      if (remoteAudio.srcObject !== s) remoteAudio.srcObject = s;
+      playRemote();
+    },
+    onState: s => { rtcStateEl.textContent = rtcLabel(s); rtcStateEl.dataset.s = s; },
     onVideoSuspended: off => { $('notice').textContent = off ? 'Bağlantı zayıf: görüntü kapatıldı, ses sürüyor' : ''; },
   });
   (net as any).rtc = rtc;
   for (const [ev, cb] of handlers) rtc.on(ev, cb);
-  rtc.on('__open', () => net.send('sync_req', { vector: state.vector, reply: false }));
+  rtc.on('__open', () => { net.send('sync_req', { vector: state.vector, reply: false }); net.send('medya', { role, mic: micOn(), cam: camOn() }); });
   if (bcUp) rtc.signalUp();
+}
+function rtcLabel(s: string) {
+  return ({ new: 'görüşme hazırlanıyor', connecting: 'görüşme bağlanıyor', connected: 'görüşme bağlı', disconnected: 'görüşme koptu, yeniden deneniyor', failed: 'görüşme kurulamadı, yeniden deneniyor', closed: 'görüşme kapandı' } as Record<string, string>)[s] ?? s;
 }
 
 // yayın + veri kanalı için ortak dinleyiciler (rtc sonradan kurulduğu için listede tutulur)
 const handlers: [string, (p: any) => void][] = [];
 const listen = (ev: string, cb: (p: any) => void) => { handlers.push([ev, cb]); bc.on(ev, cb); };
+listen('medya', (p: any) => {
+  if (!p || p.role === role) return;
+  const who = p.role === 'T' ? 'Öğretmenin' : 'Öğrencinin';
+  const off = [p.mic === false ? 'mikrofonu' : '', p.cam === false ? 'kamerası' : ''].filter(Boolean);
+  peerNote.textContent = off.length ? `${who} ${off.join(' ve ')} kapalı` : '';
+});
 
 // ---------- çizim ----------
 const bgCanvas = $<HTMLCanvasElement>('bg');
@@ -424,6 +532,9 @@ function bulk(n: number, seed = 9) {
   dcOpen: () => !!rtc?.open,
   via: () => ({ dc: net.viaDc, bc: net.viaBc }),
   rtcStats: () => rtc?.stats(),
+  remoteAudioPlaying: () => !remoteAudio.paused && !!remoteAudio.srcObject,
+  soundButton: () => !soundBtn.hidden,
+  offersMade: () => rtc?.offersMade ?? 0,
   reconnects: () => rtc?.reconnects ?? 0,
   lasers: () => lasers.length,
   status: () => $('status').dataset.s,

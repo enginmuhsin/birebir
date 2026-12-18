@@ -5,6 +5,8 @@ export interface AppConfig {
   supabaseUrl: string;
   supabaseKey: string;          // publishable (anon) anahtar; tarayıcıda kullanılmak içindir
   iceServers: RTCIceServer[];
+  /** true ise ders açılırken bl-turn işlevinden kısa ömürlü TURN bilgisi istenir (farklı ağlar için röle). */
+  turn?: boolean;
   /** Yalnız yerel test: Realtime yerine bu WebSocket sinyal sunucusu kullanılır. */
   testSignalUrl?: string;
 }
@@ -129,4 +131,19 @@ export async function gzip(json: unknown): Promise<ArrayBuffer> {
 export async function gunzip<T>(ab: ArrayBuffer): Promise<T> {
   const s = new Blob([ab]).stream().pipeThrough(new DecompressionStream('gzip'));
   return JSON.parse(await new Response(s).text());
+}
+
+/** Kısa ömürlü TURN bilgisi (Cloudflare). Kapalıysa, ayarlanmamışsa ya da 4 sn içinde gelmezse null: STUN ile devam edilir. */
+export async function turnSunuculari(token: string): Promise<RTCIceServer[] | null> {
+  if (!cfg.turn) return null;
+  const ac = new AbortController(); const t = setTimeout(() => ac.abort(), 4000);
+  try {
+    const r = await fetch(`${cfg.supabaseUrl}/functions/v1/bl-turn`, {
+      method: 'POST', signal: ac.signal,
+      headers: { authorization: `Bearer ${token}`, apikey: cfg.supabaseKey, 'content-type': 'application/json' }, body: '{}',
+    });
+    if (r.status !== 200) return null;
+    const j = await r.json();
+    return Array.isArray(j.iceServers) ? [...cfg.iceServers, ...j.iceServers] : null;
+  } catch { return null; } finally { clearTimeout(t); }
 }

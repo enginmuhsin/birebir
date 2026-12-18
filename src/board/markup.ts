@@ -18,6 +18,15 @@ export const BOARD_CSS = `
   .stack { position: relative; }
   .stack canvas { position: absolute; left: 0; top: 0; display: block; }
   #ink { touch-action: none; }
+  #medianotice { color: #b91c1c; font-size: 13px; font-weight: 600; }
+  #medianotice:empty, #peermedia:empty { display: none; }
+  #peermedia { color: #b45309; font-size: 13px; }
+  #mic[data-off="true"], #cam[data-off="true"] { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+  .meter { display: inline-block; width: 40px; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; vertical-align: middle; }
+  #micmeter { display: block; height: 100%; width: 0; background: #16a34a; transition: width .1s; }
+  #peeraudio { font-size: 15px; opacity: .35; }
+  #peeraudio[data-on="true"] { opacity: 1; }
+  #sesac { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 20; font-size: 18px; padding: 14px 22px; border-radius: 999px; background: #2563eb; color: #fff; border: 0; box-shadow: 0 6px 20px rgba(0,0,0,.25); }
   #videos { position: fixed; right: 12px; bottom: 12px; display: flex; gap: 8px; z-index: 6; }
   video { width: 160px; height: 90px; background: #111; border-radius: 8px; object-fit: cover; }
   #local { width: 96px; height: 54px; align-self: flex-end; }
@@ -33,7 +42,10 @@ export const BOARD_HTML = `<header>
     <strong id="who"></strong>
     <span class="pill" id="status">bağlanıyor</span>
     <span class="pill" id="rtc">görüşme bekleniyor</span>
+    <span id="peeraudio" hidden aria-label="Karşı tarafın sesi">🔊</span>
     <span id="notice"></span>
+    <span id="peermedia"></span>
+    <span id="medianotice" role="alert"></span>
     <span id="locked" hidden>Öğretmen kalemini kapattı; lazerle gösterebilirsin.</span>
   </div>
   <div class="row" id="toolbar" role="toolbar" aria-label="Tahta araçları">
@@ -60,11 +72,15 @@ export const BOARD_HTML = `<header>
     <button id="pdfbtn" class="t-only">PDF ekle</button>
     <input id="pdf" type="file" accept="application/pdf" hidden>
     <button id="pen" class="t-only"></button>
+    <button id="mic">Mikrofon</button><span class="meter" aria-hidden="true"><span id="micmeter"></span></span>
+    <button id="cam">Kamera</button>
     <button id="leave">Dersten çık</button>
   </div>
 </header>
 <main><div class="stack" id="wrap"><canvas id="bg"></canvas><canvas id="ink"></canvas></div></main>
-<div id="videos"><video id="remote" autoplay playsinline></video><video id="local" autoplay playsinline muted></video></div>`;
+<div id="videos"><video id="remote" autoplay playsinline muted></video><video id="local" autoplay playsinline muted></video></div>
+<audio id="remoteAudio" autoplay playsinline></audio>
+<button id="sesac" hidden>🔊 Sesi açmak için dokunun</button>`;
 
 let injected = false;
 export function injectStyle() {
