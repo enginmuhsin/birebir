@@ -24,6 +24,9 @@ export const OFFER_PATIENCE_MS = 15000;
 /** Öğretmen, son teklifinden bu süre geçmeden gelen merhabaları yok sayar (bağlantı başarısız değilse). */
 export const REOFFER_GUARD_MS = 10000;
 
+/** Karşı taraf cevap verdiği halde bu sürede bağlanılamazsa ağ engeli uyarısı gösterilir. */
+export const BLOCKED_HINT_MS = 20000;
+
 export class RtcLink {
   pc: RTCPeerConnection | null = null;
   board: RTCDataChannel | null = null;
@@ -45,6 +48,27 @@ export class RtcLink {
   private screen = false;
   reconnects = 0;
   offersMade = 0;
+  /** Üst üste kaç kez bağlantı kurulamadı (ağ engeli tanısı için). */
+  failStreak = 0;
+  /** Röle (TURN) sunucusu verildi mi? */
+  get hasRelay() { return this.o.iceServers.some(s => [s.urls].flat().some(u => /^turns?:/.test(String(u)))); }
+  /** Bağlantı kurulamıyorsa arayüze tanı bildirir: 'engel' (röle yok) ya da 'engel-role' (röleyle de olmadı). */
+  private reportBlocked() { this.o.onState(this.hasRelay ? 'engel-role' : 'engel'); }
+  private blockedTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * Bağlanma denemeleri (yeniden teklifler dahil) 20 sn boyunca sonuç vermezse ve karşı taraf cevap verdiyse
+   * büyük olasılıkla ağ engeli vardır (mobil veri / okul ağı). Nesilden bağımsız tek bir sayaç tutulur.
+   */
+  private armBlockedHint(ms: number) {
+    if (this.blockedTimer) return;
+    this.blockedTimer = setTimeout(() => {
+      this.blockedTimer = null;
+      const p = this.pc;
+      if (!p || p.connectionState === 'connected') return;
+      if (p.remoteDescription && p.connectionState !== 'closed') this.reportBlocked();
+      else this.armBlockedHint(5000); // karşı taraf henüz yok: beklemeye devam
+    }, ms);
+  }
 
   constructor(private signal: Transport, private o: RtcOptions, private now: () => number = () => Date.now()) {
     signal.on('rtc', m => { this.chain = this.chain.then(() => this.onSignal(m)); });
@@ -98,7 +122,12 @@ export class RtcLink {
     pc.onconnectionstatechange = () => {
       if (gen !== this.generation) return;
       this.o.onState(pc.connectionState);
-      if (pc.connectionState === 'connected') void this.tuneSenders(pc);
+      if (pc.connectionState === 'connected') {
+        this.failStreak = 0;
+        if (this.blockedTimer) { clearTimeout(this.blockedTimer); this.blockedTimer = null; }
+        void this.tuneSenders(pc);
+      }
+      if (pc.connectionState === 'failed') { this.failStreak++; if (this.failStreak >= 2) this.reportBlocked(); }
       if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
         // kendiliğinden düzelmezse sıfırdan kur (failed hemen, disconnected 3 sn sonra)
         const wait = pc.connectionState === 'failed' ? 0 : 3000;
@@ -112,6 +141,7 @@ export class RtcLink {
       }
     };
     pc.ondatachannel = e => this.attach(e.channel);
+    this.armBlockedHint(BLOCKED_HINT_MS);
     return pc;
   }
 

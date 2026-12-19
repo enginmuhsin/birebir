@@ -228,3 +228,42 @@ test('kamerası olmayan öğrencinin görüntü satırı da açık kalır (sonra
   await S.setVideoTrack(screen as any, true);
   assert.equal(v.track, screen);
 }));
+
+test('karşı taraf cevap verdiği halde bağlantı kurulamazsa ağ engeli bildirilir (röle varsa ayrı uyarı)', withTimers(async () => {
+  ICE_MS = 10_000_000; // ağ engeli: ICE hiç tamamlanmaz
+  for (const [ice, want] of [[[], 'engel'], [[{ urls: 'turn:turn.example:3478', username: 'u', credential: 'p' }], 'engel-role']] as const) {
+    pcs.clear();
+    const n = link(200);
+    const st: string[] = [];
+    const T = new RtcLink(n.T, { role: 'T', iceServers: [...ice], media: media(['audio', 'video']), onRemoteStream: () => {}, onState: s => st.push(s) }, () => Date.now());
+    const S = mkLink(n.S, 'S', media(['audio', 'video']), []);
+    T.signalUp(); S.signalUp();
+    await run(25000);
+    assert.equal(T.open, false);
+    assert.ok(st.includes(want), `${want} bekleniyordu: ${st.join(',')}`);
+  }
+}));
+
+test('normal bağlantıda ağ engeli uyarısı çıkmaz', withTimers(async () => {
+  ICE_MS = 500;
+  const n = link(100);
+  const st: string[] = [];
+  const T = new RtcLink(n.T, { role: 'T', iceServers: [], media: media(['audio', 'video']), onRemoteStream: () => {}, onState: s => st.push(s) }, () => Date.now());
+  const S = mkLink(n.S, 'S', media(['audio', 'video']), []);
+  T.signalUp(); S.signalUp();
+  await run(30000);
+  assert.equal(T.open, true);
+  assert.ok(!st.some(s => s.startsWith('engel')), st.join(','));
+}));
+
+test('kamera seçilmemişse Phone Link gibi sanal kamera yerine bilgisayarın kendi kamerası seçilir', async () => {
+  const { bestCamera, cameraScore } = await import('../src/board/call-ui.ts');
+  const devs = [
+    { kind: 'videoinput', deviceId: 'tel', label: 'Windows Virtual Camera' },
+    { kind: 'audioinput', deviceId: 'mic', label: 'Mikrofon' },
+    { kind: 'videoinput', deviceId: 'dahili', label: 'Integrated Webcam (0c45:6a1b)' },
+  ] as any;
+  assert.equal(bestCamera(devs), 'dahili');
+  assert.ok(cameraScore('Galaxy A54 Arka Kamera') < 0);
+  assert.equal(bestCamera([{ kind: 'videoinput', deviceId: 'a', label: 'Kamera 1' }, { kind: 'videoinput', deviceId: 'b', label: 'Kamera 2' }] as any), 'a', 'eşitlikte sistem sırası');
+});

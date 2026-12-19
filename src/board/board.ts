@@ -9,7 +9,7 @@ import {
 import type { Status, Transport } from './transport.js';
 import { BOARD_HTML, injectStyle } from './markup.js';
 import { HybridTransport, RtcLink } from './rtc.js';
-import { runLobby, savedDevices, setupVideoPanel, type DeviceChoice } from './call-ui.js';
+import { bestCamera, cameraScore, runLobby, savedDevices, setupVideoPanel, type DeviceChoice } from './call-ui.js';
 import { Renderer, type Laser } from './render.js';
 import { pdfToPages } from './pdf.js';
 
@@ -91,12 +91,33 @@ async function getMedia(d: DeviceChoice = savedDevices()): Promise<{ media: Medi
   for (const c of [{ audio, video }, { audio }, { video }] as MediaStreamConstraints[]) {
     try {
       const m = await navigator.mediaDevices.getUserMedia(c);
+      if (c.video && !d.cam) await preferBuiltInCamera(m, video);
       const note = !c.video ? 'Kamera açılamadı; yalnız sesle devam ediliyor. ' + mediaError(firstErr)
         : !c.audio ? 'Mikrofon açılamadı! Karşı taraf sizi duyamaz. ' + mediaError(firstErr) : '';
       return { media: m, note };
     } catch (e) { firstErr ??= e; if ((e as any)?.name === 'NotAllowedError') break; }
   }
   return { media: null, note: mediaError(firstErr) + (inAppBrowser() ? ' Bağlantıyı Chrome ya da Safari\'de açmak çoğu zaman çözer.' : '') };
+}
+
+/**
+ * Kullanıcı kamera seçmemişken tarayıcı sanal bir kamerayı (ör. Windows Phone Link ile bağlı telefon) açtıysa
+ * bilgisayarın kendi kamerasına geçer. Seçim cihaz kontrolü ekranından her zaman değiştirilebilir ve hatırlanır.
+ */
+async function preferBuiltInCamera(m: MediaStream, video: MediaTrackConstraints) {
+  const cur = m.getVideoTracks()[0];
+  if (!cur || !navigator.mediaDevices?.enumerateDevices) return;
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const id = bestCamera(devs);
+    const curId = cur.getSettings().deviceId;
+    const better = devs.find(x => x.deviceId === id);
+    if (!id || id === curId || !better || cameraScore(better.label) <= cameraScore(cur.label)) return;
+    const n = await navigator.mediaDevices.getUserMedia({ video: { ...video, deviceId: { exact: id } } });
+    const t = n.getVideoTracks()[0];
+    if (!t) return;
+    m.removeTrack(cur); cur.stop(); m.addTrack(t);
+  } catch { /* olmazsa ilk açılan kamerayla devam */ }
 }
 
 /** Karşı tarafın sesi ayrı bir <audio> öğesinden çalınır; tarayıcı dokunmadan çalmaya izin vermezse "Sesi aç" düğmesi çıkar. */
@@ -250,7 +271,13 @@ async function startRtc() {
       if (remoteAudio.srcObject !== s) remoteAudio.srcObject = s;
       playRemote();
     },
-    onState: s => { rtcStateEl.textContent = rtcLabel(s); rtcStateEl.dataset.s = s; panel.setLive(s === 'connected' || s === 'veri kanalı açık' || (s !== 'failed' && s !== 'disconnected' && !!rtc?.open)); },
+    onState: s => {
+      if (s === 'engel' || s === 'engel-role') {
+        $('notice').textContent = s === 'engel'
+          ? 'Görüntü ve ses kurulamadı: ağlardan biri (çoğunlukla mobil veri ya da okul ağı) doğrudan bağlantıya izin vermiyor. İki cihaz aynı Wi-Fi\'deyse çalışır; farklı ağlar için röle sunucusu gerekir. Tahta çalışmaya devam eder.'
+          : 'Görüntü ve ses röle sunucusu üzerinden de kurulamadı. Sayfayı iki tarafta da yenileyip tekrar deneyin. Tahta çalışmaya devam eder.';
+      } else if (s === 'connected' && /kurulamadı/.test($('notice').textContent ?? '')) $('notice').textContent = '';
+      rtcStateEl.textContent = rtcLabel(s); rtcStateEl.dataset.s = s; panel.setLive(s === 'connected' || s === 'veri kanalı açık' || (s !== 'failed' && s !== 'disconnected' && !!rtc?.open)); },
     onVideoSuspended: off => { $('notice').textContent = off ? 'Bağlantı zayıf: görüntü kapatıldı, ses sürüyor' : ''; },
   });
   (net as any).rtc = rtc;
@@ -260,7 +287,7 @@ async function startRtc() {
   if (bcUp) rtc.signalUp();
 }
 function rtcLabel(s: string) {
-  return ({ new: 'görüşme hazırlanıyor', connecting: 'görüşme bağlanıyor', connected: 'görüşme bağlı', disconnected: 'görüşme koptu, yeniden deneniyor', failed: 'görüşme kurulamadı, yeniden deneniyor', closed: 'görüşme kapandı' } as Record<string, string>)[s] ?? s;
+  return ({ new: 'görüşme hazırlanıyor', connecting: 'görüşme bağlanıyor', connected: 'görüşme bağlı', disconnected: 'görüşme koptu, yeniden deneniyor', failed: 'görüşme kurulamadı, yeniden deneniyor', closed: 'görüşme kapandı', engel: 'görüşme ağ engeline takıldı', 'engel-role': 'görüşme kurulamadı' } as Record<string, string>)[s] ?? s;
 }
 
 // yayın + veri kanalı için ortak dinleyiciler (rtc sonradan kurulduğu için listede tutulur)
